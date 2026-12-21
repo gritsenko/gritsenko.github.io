@@ -11,6 +11,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/lucide-react/0.263.1/lucide-react.min.js"></script>
     <!-- Whammy.js for direct WebM encoding -->
     <script src="https://cdn.jsdelivr.net/gh/antimatter15/whammy/whammy.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 
     <style>
         html, body {
@@ -91,6 +92,7 @@
             transition: all 0.2s;
         }
         .btn-primary:hover { background: #2563eb; }
+        #previewBtn.playing { background: #b91c1c; }
         .btn-primary:disabled { background: #1e293b; color: #64748b; }
 
         .scroll-custom::-webkit-scrollbar { width: 6px; }
@@ -137,6 +139,11 @@
             z-index: 101;
             border: 1px solid rgba(255,255,255,0.1);
             box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+        }
+        #renderEta {
+            margin-top: 4px;
+            color: #93c5fd;
+            font-variant-numeric: tabular-nums;
         }
         #renderProgressBar {
             width: 100%;
@@ -189,6 +196,7 @@
     <!-- Render Progress for High Quality Recording -->
     <div id="renderProgress">
         <div id="renderText">Rendering Frame: 0/0</div>
+        <div id="renderEta"></div>
         <div id="renderProgressBar"><div id="renderProgressFill"></div></div>
         <button id="cancelRenderBtn">Cancel Recording</button>
     </div>
@@ -249,7 +257,7 @@
                         <input type="checkbox" id="waitForTilesInput" checked class="w-4 h-4 rounded border-white/10">
                     </div>
                     <div class="flex items-center justify-between">
-                        <label class="text-xs">Quick mode (fast canvas)</label>
+                        <label class="text-xs">Quick mode (skip tile wait)</label>
                         <input type="checkbox" id="quickModeInput" class="w-4 h-4 rounded border-white/10">
                     </div>
                 </div>
@@ -267,6 +275,10 @@
         </div>
 
         <div class="p-5 border-t border-white/10 bg-black/20 space-y-3">
+            <label class="flex items-center gap-2 text-xs cursor-pointer">
+                <input type="checkbox" id="splitFlightsInput" class="w-4 h-4">
+                Separate WebM clips (intro + flights, ZIP)
+            </label>
             <div class="grid grid-cols-2 gap-2">
                 <button id="previewBtn" class="btn-primary flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-medium">
                     <span>Preview</span>
@@ -313,10 +325,9 @@
             "esri/layers/GraphicsLayer",
             "esri/Graphic",
             "esri/geometry/Point",
-            "esri/core/watchUtils",
-            "esri/Camera"
+            "esri/core/watchUtils"
         ], function (
-            esriConfig, intl, Map, SceneView, Search, Locator, ElevationLayer, BaseElevationLayer, GraphicsLayer, Graphic, Point, watchUtils, Camera
+            esriConfig, intl, Map, SceneView, Search, Locator, ElevationLayer, BaseElevationLayer, GraphicsLayer, Graphic, Point, watchUtils
         ) {
             
             esriConfig.locale = "en";
@@ -372,50 +383,66 @@
                 alphaCompositingEnabled: true
             });
 
-            const GLOBE_OVERVIEW_ALTITUDE = 42000000;
-            const GLOBE_OVERVIEW_DURATION = 1800;
+            const INTRO_DURATION = 3000;
 
-            function getMidpoint(a, b) {
-                if (!a) return b ? b.clone() : null;
-                if (!b) return a.clone();
-                const latitude = (a.latitude + b.latitude) / 2;
-                const longitude = (a.longitude + b.longitude) / 2;
-                return new Point({ latitude, longitude, spatialReference: a.spatialReference || b.spatialReference });
+            // Interpolate on the globe, keeping the camera near each city while zoomed in.
+            function createFlight(start, end) {
+                const rad = Math.PI / 180;
+                const lat = start.position.latitude * rad;
+                const destLat = end.position.latitude * rad;
+                const lon = start.position.longitude * rad;
+                const delta = end.position.longitude * rad - lon;
+                const east = Math.cos(destLat) * Math.sin(delta);
+                const north = Math.cos(lat) * Math.sin(destLat) - Math.sin(lat) * Math.cos(destLat) * Math.cos(delta);
+                const bearing = Math.atan2(east, north);
+                const dot = Math.sin(lat) * Math.sin(destLat) + Math.cos(lat) * Math.cos(destLat) * Math.cos(delta);
+                const angle = Math.atan2(Math.hypot(east, north), dot);
+                const distance = angle * 6371000;
+                const z0 = Math.max(1, start.position.z);
+                const z1 = Math.max(1, end.position.z);
+                const peak = Math.max(z0, z1, Math.min(24000000, distance * 1.5));
+                const turn = (end.heading - start.heading + 540) % 360 - 180;
+                const smooth = t => t * t * (3 - 2 * t);
+                const cinematic = easingInput.value !== "linear";
+                // Longer zooms get more time. Skip the climb when starting above the route.
+                const rise = Math.log(peak / z0);
+                const fall = Math.log(peak / z1);
+                const apex = (rise + 0.5) / (rise + fall + 1);
+                const departure = apex * 0.53;
+                const arrival = 1 - (1 - apex) * 0.53;
+
+                return t => {
+                    if (t <= 0) return start.clone();
+                    if (t >= 1) return end.clone();
+                    const progress = cinematic
+                        ? smooth(Math.max(0, Math.min(1, (t - departure) / (arrival - departure))))
+                        : t;
+                    const arc = angle * progress;
+                    const sinLat = Math.sin(lat) * Math.cos(arc) + Math.cos(lat) * Math.sin(arc) * Math.cos(bearing);
+                    const lonOffset = Math.atan2(Math.sin(bearing) * Math.sin(arc) * Math.cos(lat),
+                        Math.cos(arc) - Math.sin(lat) * sinLat);
+                    const cam = start.clone();
+                    cam.position.latitude = Math.asin(Math.max(-1, Math.min(1, sinLat))) / rad;
+                    cam.position.longitude = ((lon + lonOffset) / rad + 540) % 360 - 180;
+                    cam.heading = start.heading + turn * progress;
+                    const climbing = t < apex;
+                    const phase = climbing ? t / apex : (1 - t) / (1 - apex);
+                    const zoom = cinematic ? smooth(phase) : phase;
+                    // Logarithmic altitude keeps changes in apparent map scale gradual.
+                    cam.position.z = peak * Math.exp(-(climbing ? rise : fall) * (1 - zoom));
+                    cam.tilt = (climbing ? start.tilt : end.tilt) * (1 - zoom);
+                    return cam;
+                };
             }
 
-            function createGlobeCamera(targetPoint, heading = 0) {
-                const point = targetPoint ? targetPoint.clone() : new Point({ latitude: 0, longitude: 0 });
-                return new Camera({
-                    position: {
-                        latitude: point.latitude,
-                        longitude: point.longitude,
-                        z: GLOBE_OVERVIEW_ALTITUDE
-                    },
-                    heading,
-                    tilt: 0
-                });
-            }
-
-            async function zoomOutToGlobe(targetPoint, heading = view.camera.heading, duration = GLOBE_OVERVIEW_DURATION) {
-                if (!targetPoint) return;
-                await view.goTo({
-                    target: targetPoint.clone(),
-                    zoom: 4,
-                    heading,
-                    tilt: 0
-                }, { duration, easing: "in-out-quadratic" });
-            }
-
-            async function goToCheckpointWithGlobalZoom(cp, fromTarget, goToOptions = {}, overviewDuration = GLOBE_OVERVIEW_DURATION) {
-                if (!cp) return;
-                const overviewTarget = getMidpoint(fromTarget, cp.target);
-                await zoomOutToGlobe(overviewTarget, cp.heading, overviewDuration);
-                return view.goTo({
-                    target: cp.target,
-                    zoom: 15,
-                    heading: cp.heading,
-                    tilt: cp.tilt
-                }, goToOptions);
+            async function flightTo(cp) {
+                const start = view.camera.clone();
+                try {
+                    await view.goTo({ target: cp.target, zoom: 15, heading: cp.heading, tilt: cp.tilt }, { animate: false });
+                    return createFlight(start, view.camera.clone());
+                } finally {
+                    view.camera = start;
+                }
             }
 
             const searchWidget = new Search({
@@ -438,7 +465,6 @@
 
             let checkpoints = [];
             let isAnimating = false;
-            let whammyEncoder = null; // Changed from mediaRecorder
 
             // UI Elements
             const checkpointListEl = document.getElementById("checkpointList");
@@ -446,6 +472,8 @@
             const addBtn = document.getElementById("addBtn");
             const previewBtn = document.getElementById("previewBtn");
             const recordBtn = document.getElementById("recordBtn");
+            const splitFlightsInput = document.getElementById("splitFlightsInput");
+            const panel = document.querySelector(".overlay-panel");
             const clearBtn = document.getElementById("clearBtn");
             const loader = document.getElementById("loader");
             const showMarkersInput = document.getElementById("showMarkersInput");
@@ -457,6 +485,7 @@
             const durationInput = document.getElementById("durationInput");
             const renderProgress = document.getElementById("renderProgress");
             const renderText = document.getElementById("renderText");
+            const renderEta = document.getElementById("renderEta");
             const renderProgressFill = document.getElementById("renderProgressFill");
             const cancelRenderBtn = document.getElementById("cancelRenderBtn");
             
@@ -513,12 +542,18 @@
                             ...cp,
                             target: Point.fromJSON(cp.target)
                         }));
-                        renderCheckpoints();
-                        updateMapMarkers();
                     }
                 } catch(e) {
                     console.error("Load failed", e);
                 }
+                if (!checkpoints.length) {
+                    checkpoints = [
+                        { id: 1, name: "Moscow", target: new Point({ longitude: 37.6208, latitude: 55.7539 }), heading: 0, tilt: 0 },
+                        { id: 2, name: "Paris", target: new Point({ longitude: 2.2945, latitude: 48.8584 }), heading: 0, tilt: 0 }
+                    ];
+                }
+                renderCheckpoints();
+                updateMapMarkers();
             }
 
             // --- Modal Functions ---
@@ -686,21 +721,7 @@
                 });
             }
 
-            async function gotoCP(idx, animate = true) {
-                const cp = checkpoints[idx];
-                if (!cp) return;
-                const startTarget = getCenterLocation();
-                if (!animate) {
-                    return view.goTo({
-                        target: cp.target,
-                        zoom: 15,
-                        heading: cp.heading,
-                        tilt: cp.tilt
-                    }, { animate: false });
-                }
-                return goToCheckpointWithGlobalZoom(cp, startTarget);
-            }
-            window.gotoCP = gotoCP;
+            window.gotoCP = index => startPreview(index);
 
             window.removeCP = (idx) => { 
                 checkpoints.splice(idx, 1); 
@@ -727,58 +748,88 @@
 
             // --- ANIMATION CONTROLLERS ---
 
-            async function startPreview() {
-                if (checkpoints.length < 1) {
-                    alert("Please add at least 1 checkpoint.");
-                    return;
-                }
-                isAnimating = true;
-                const duration = parseInt(durationInput.value) || 5000;
-                const easing = easingInput.value;
-                const wait = document.getElementById("waitForTilesInput").checked;
+            let activePreview = null;
 
-                // 1. Move from CURRENT CAMERA to FIRST POINT
-                const firstCP = checkpoints[0];
-                highlightCheckpoint(0);
-                const startTarget = getCenterLocation();
-
-                await goToCheckpointWithGlobalZoom(firstCP, startTarget, {
-                    duration: 3000, // Intro duration
-                    easing: "in-out-quadratic"
-                });
-
-                if (wait) await waitForTiles();
-
-                // 2. Loop through rest
-                for (let i = 0; i < checkpoints.length - 1; i++) {
-                    if (!isAnimating) break;
-                    const endCP = checkpoints[i+1];
-                    highlightCheckpoint(i + 1);
-
-                    const segmentStart = checkpoints[i].target;
-                    await goToCheckpointWithGlobalZoom(endCP, segmentStart, {
-                        duration: duration,
-                        easing: easing
-                    });
-
-                    if (wait && isAnimating) await waitForTiles();
-                }
-
+            function stopPreview() {
+                if (!activePreview) return;
+                activePreview = null;
+                previewBtn.textContent = "Preview";
+                previewBtn.classList.remove("playing");
+                recordBtn.disabled = false;
                 highlightCheckpoint(-1);
-                isAnimating = false;
+            }
+
+            async function startPreview(singleIndex) {
+                if (activePreview || isAnimating || panel.inert) return;
+                if (!checkpoints.length) return alert("Please add at least 1 checkpoint.");
+                const session = {};
+                activePreview = session;
+                previewBtn.textContent = "Stop";
+                previewBtn.classList.add("playing");
+                recordBtn.disabled = true;
+                const duration = Math.max(1, parseInt(durationInput.value) || 5000);
+                const wait = document.getElementById("waitForTilesInput").checked;
+                const route = singleIndex === undefined ? checkpoints.slice() : [checkpoints[singleIndex]];
+                try {
+                    for (const cp of route) {
+                        highlightCheckpoint(checkpoints.indexOf(cp));
+                        const flight = await flightTo(cp);
+                        if (session !== activePreview) return;
+                        const ms = cp === route[0] && singleIndex === undefined ? INTRO_DURATION : duration;
+                        const start = performance.now();
+                        let t = 0;
+                        while (t < 1) {
+                            await new Promise(requestAnimationFrame);
+                            if (session !== activePreview) return;
+                            t = Math.min(1, (performance.now() - start) / ms);
+                            view.camera = flight(t);
+                        }
+                        if (wait) {
+                            await waitForTiles();
+                            if (session !== activePreview) return;
+                        }
+                    }
+                } catch (error) {
+                    if (error.name !== "AbortError") console.error("Preview failed", error);
+                } finally {
+                    if (session === activePreview) stopPreview();
+                }
             }
 
             // --- FRAME-BY-FRAME RECORDER ENGINE (WHAMMY.JS + SCREENSHOTS) ---
             
             async function startRecordingFrameByFrame() {
-                if (checkpoints.length < 1) return;
-                
+                if (isAnimating || panel.inert) return;
+                if (!checkpoints.length) return alert("Please add at least 1 checkpoint.");
+                if (!window.Whammy || (splitFlightsInput.checked && !window.JSZip)) {
+                    return alert("Recording libraries failed to load. Please reload the page.");
+                }
+
                 isAnimating = true;
+                panel.inert = true;
                 document.body.classList.add("is-recording");
                 renderProgress.style.display = "block";
-                
+                renderProgressFill.style.width = "0%";
+                renderText.innerText = "Preparing recording...";
+                renderEta.textContent = "Estimating time remaining...";
+                try {
+                    await renderFlights(splitFlightsInput.checked);
+                } catch (error) {
+                    console.error("Recording failed", error);
+                    if (isAnimating) alert("Recording failed. " + (error.message || error));
+                } finally {
+                    isAnimating = false;
+                    panel.inert = false;
+                    highlightCheckpoint(-1);
+                    document.body.classList.remove("is-recording");
+                    renderProgress.style.display = "none";
+                }
+            }
+
+            async function renderFlights(splitFlights) {
                 const fps = 30;
-                whammyEncoder = new Whammy.Video(fps);
+                const archive = splitFlights ? new JSZip() : null;
+                const frames = [];
 
                 const tempCanvas = document.createElement("canvas");
                 // Use willReadFrequently to optimize readback operations as warned by browser
@@ -800,168 +851,87 @@
                 tempCanvas.height = height;
 
                 const userDuration = parseInt(durationInput.value) || 5000;
-                const introDuration = 3000;
-
-                const ease = (t) => t < .5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
-
-                const getFrameCount = (durationMs) => Math.max(1, Math.round((durationMs / 1000) * fps));
-
-                const splitTransitionDurations = (totalDuration) => {
-                    const overview = Math.min(2000, Math.floor(totalDuration * 0.35));
-                    const travel = Math.max(200, totalDuration - overview);
-                    return { overview, travel };
-                };
-
-                const introSplit = splitTransitionDurations(introDuration);
-                const segmentSplit = splitTransitionDurations(userDuration);
-
-                const introOverviewFrames = getFrameCount(introSplit.overview);
-                const introTravelFrames = getFrameCount(introSplit.travel);
-                const transitionOverviewFrames = getFrameCount(segmentSplit.overview);
-                const transitionTravelFrames = getFrameCount(segmentSplit.travel);
-
-                let totalFrames = introOverviewFrames + introTravelFrames;
-                if (checkpoints.length > 1) {
-                    totalFrames += (checkpoints.length - 1) * (transitionOverviewFrames + transitionTravelFrames);
-                }
-                if (totalFrames === 0) totalFrames = 1;
-
+                const frameCount = ms => Math.max(2, Math.round(ms * fps / 1000));
+                const introFrames = frameCount(INTRO_DURATION);
+                const segmentFrames = frameCount(userDuration);
+                const totalFrames = introFrames + (checkpoints.length - 1) * segmentFrames;
                 let currentFrameIndex = 0;
+                let lastFrameTime = performance.now();
+                let averageFrameMs = 0;
 
-                const captureFrame = async (useQuick = false) => {
-                    // Fill background with black to avoid transparency issues
-                    tempCtx.fillStyle = "#000000";
-                    tempCtx.fillRect(0, 0, width, height);
-
-                    if (useQuick) {
-                        // Quick mode: try to get the WebGL canvas
-                        let canvas = null;
-                        // Try standard property or fallback to container lookup (common in 3D libraries)
-                        if (view.canvas) {
-                            canvas = view.canvas;
-                        } else {
-                            canvas = view.container.querySelector("canvas");
-                        }
-
-                        if (canvas) {
-                            tempCtx.drawImage(canvas, 0, 0, width, height);
-                        } else {
-                            // Fallback if canvas not found: simple text
-                            tempCtx.fillStyle = "red";
-                            tempCtx.innerText = "Canvas not found";
-                        }
-                        whammyEncoder.add(tempCanvas);
-                    } else {
-                        const screenshot = await view.takeScreenshot({ width: width, height: height, format: 'jpg', quality: 90 });
-                        tempCtx.putImageData(screenshot.data, 0, 0);
-                        whammyEncoder.add(tempCanvas);
-                    }
+                const captureFrame = async () => {
+                    const screenshot = await view.takeScreenshot({ width, height, format: "jpg", quality: 90 });
+                    tempCtx.putImageData(screenshot.data, 0, 0);
+                    // Store compressed frames so long routes don't retain raw RGBA screenshots.
+                    const frame = tempCanvas.toDataURL("image/webp", 0.9);
+                    if (!frame.startsWith("data:image/webp;base64,")) throw new Error("WebP encoding is unavailable.");
+                    frames.push({ width, height, duration: 1000 / fps, data: getVP8Chunk(frame) });
                     currentFrameIndex++;
-                    updateProgress(currentFrameIndex, totalFrames);
+                    const now = performance.now();
+                    // Average the first frames, then gradually adapt to changes in tile loading speed.
+                    averageFrameMs += (now - lastFrameTime - averageFrameMs) / Math.min(currentFrameIndex, 30);
+                    lastFrameTime = now;
+                    updateProgress(currentFrameIndex, totalFrames, averageFrameMs);
                 };
 
-                const animateSegment = async (startCam, endCam, durationMs, useArc = false) => {
-                    const frameCount = getFrameCount(durationMs);
-                    if (frameCount <= 0) return;
-                    const useQuick = quickModeInput.checked;
-                    for (let f = 0; f < frameCount && isAnimating; f++) {
-                        const rawProgress = frameCount === 1 ? 1 : f / (frameCount - 1);
-                        const t = ease(rawProgress);
-                        const cam = interpolateCamera(startCam, endCam, t, useArc);
-                        view.camera = cam;
-                        if (!useQuick) await waitForTiles();
-                        await captureFrame(useQuick);
+                const useQuick = quickModeInput.checked;
+                for (let i = 0; i < checkpoints.length; i++) {
+                    if (!isAnimating) return;
+                    const cp = checkpoints[i];
+                    const previous = checkpoints[i - 1];
+                    const count = previous ? segmentFrames : introFrames;
+                    highlightCheckpoint(i);
+                    const flight = await flightTo(cp);
+                    for (let f = 0; f < count && isAnimating; f++) {
+                        view.camera = flight(f / (count - 1));
+                        if (useQuick) await new Promise(requestAnimationFrame);
+                        else await waitForTiles();
+                        if (!isAnimating) return;
+                        await captureFrame();
                     }
-                };
+                    if (!isAnimating) return;
 
-                const startCam = view.camera.clone();
-                const firstCP = checkpoints[0];
-                const startTarget = getCenterLocation();
-                await view.goTo({ target: firstCP.target, zoom: 15, heading: firstCP.heading, tilt: firstCP.tilt }, { animate: false });
-                const cp0Cam = view.camera.clone();
-
-                view.camera = startCam.clone();
-                const introMidpoint = getMidpoint(startTarget, firstCP.target);
-                const introGlobeCam = createGlobeCamera(introMidpoint, firstCP.heading);
-                await animateSegment(startCam, introGlobeCam, introSplit.overview);
-                await animateSegment(introGlobeCam, cp0Cam, introSplit.travel);
-
-                for (let i = 0; i < checkpoints.length - 1; i++) {
-                    if (!isAnimating) break;
-
-                    const cpStartCam = view.camera.clone();
-                    const endCP = checkpoints[i + 1];
-                    await view.goTo({ target: endCP.target, zoom: 15, heading: endCP.heading, tilt: endCP.tilt }, { animate: false });
-                    const cpEndCam = view.camera.clone();
-
-                    highlightCheckpoint(i + 1);
-
-                    view.camera = cpStartCam.clone();
-                    const segmentMidpoint = getMidpoint(checkpoints[i].target, endCP.target);
-                    const globeCam = createGlobeCamera(segmentMidpoint, endCP.heading);
-                    await animateSegment(cpStartCam, globeCam, segmentSplit.overview);
-                    await animateSegment(globeCam, cpEndCam, segmentSplit.travel, true);
+                    if (archive) {
+                        const number = String(i + 1).padStart(Math.max(3, String(checkpoints.length).length), "0");
+                        const from = previous ? clipName(previous.name) : "Intro";
+                        const filename = `${number}_${from}_to_${clipName(cp.name)}.webm`;
+                        archive.file(filename, Whammy.toWebM(frames));
+                        frames.length = 0;
+                    }
                 }
 
-                highlightCheckpoint(-1);
-
-                if (isAnimating) {
-                    finishRecording();
-                } else {
-                    document.body.classList.remove("is-recording");
-                    renderProgress.style.display = "none";
-                }
-                isAnimating = false;
+                renderText.innerText = archive ? "Creating ZIP..." : "Compiling video...";
+                const blob = archive
+                    ? await archive.generateAsync({ type: "blob", compression: "STORE" })
+                    : Whammy.toWebM(frames);
+                if (!isAnimating) return;
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = `globe-cinematic-${Date.now()}.${archive ? "zip" : "webm"}`;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
             }
 
-            function finishRecording() {
-                renderText.innerText = "Compiling Video...";
-                try {
-                    // Whammy.js compile(outputAsArray, callback)
-                    whammyEncoder.compile(false, function(blob) {
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        a.download = `globe-cinematic-${Date.now()}.webm`;
-                        a.click();
-                        setTimeout(() => URL.revokeObjectURL(url), 100);
-                        
-                        document.body.classList.remove("is-recording");
-                        renderProgress.style.display = "none";
-                    });
-                } catch (err) {
-                    console.error("Video compilation failed:", err);
-                    document.body.classList.remove("is-recording");
-                    renderProgress.style.display = "none";
+            function getVP8Chunk(frame) {
+                // Chrome can insert VP8X and color profile chunks before the actual VP8 frame.
+                const webp = atob(frame.slice(frame.indexOf(",") + 1));
+                for (let offset = 12; offset + 8 <= webp.length;) {
+                    const size = webp.charCodeAt(offset + 4) + webp.charCodeAt(offset + 5) * 256
+                        + webp.charCodeAt(offset + 6) * 65536 + webp.charCodeAt(offset + 7) * 16777216;
+                    const end = offset + 8 + size;
+                    if (end > webp.length) break;
+                    if (webp.slice(offset, offset + 4) === "VP8 ") {
+                        // Whammy.toWebM strips the four-byte chunk size.
+                        return webp.slice(offset + 4, end);
+                    }
+                    offset = end + (size % 2);
                 }
+                throw new Error("Missing VP8 frame in WebP image.");
             }
 
-            // Basic Linear Interpolation for Camera
-            function interpolateCamera(c1, c2, t, useArc = false) {
-                const newCam = c1.clone();
-                
-                // Linear lat/lon/heading/tilt
-                newCam.position.longitude = c1.position.longitude + (c2.position.longitude - c1.position.longitude) * t;
-                newCam.position.latitude = c1.position.latitude + (c2.position.latitude - c1.position.latitude) * t;
-                newCam.heading = c1.heading + (c2.heading - c1.heading) * t;
-                newCam.tilt = c1.tilt + (c2.tilt - c1.tilt) * t;
-                
-                // Altitude interpolation
-                if (useArc) {
-                    // Simple Sine Arc to simulate flight
-                    // Base linear height
-                    const linearZ = c1.position.z + (c2.position.z - c1.position.z) * t;
-                    // Add arc. Max height depends on distance.
-                    // Rough distance approx in degrees
-                    const dist = Math.sqrt(Math.pow(c2.position.longitude - c1.position.longitude, 2) + Math.pow(c2.position.latitude - c1.position.latitude, 2));
-                    const arcHeight = dist * 20000; 
-                    const arcZ = Math.sin(t * Math.PI) * arcHeight;
-                    newCam.position.z = linearZ + arcZ;
-                } else {
-                    newCam.position.z = c1.position.z + (c2.position.z - c1.position.z) * t;
-                }
-
-                return newCam;
+            function clipName(name) {
+                return String(name || "").trim().replace(/[^\p{L}\p{N}_-]+/gu, "_").slice(0, 40) || "Point";
             }
 
             async function waitForTiles() {
@@ -972,9 +942,18 @@
                 await new Promise(r => setTimeout(r, 200)); 
             }
 
-            function updateProgress(current, total) {
+            function updateProgress(current, total, averageFrameMs) {
                 renderText.innerText = `Rendering Frame: ${current}/${Math.ceil(total)}`;
                 renderProgressFill.style.width = `${(current/total)*100}%`;
+                if (current === total) {
+                    renderEta.textContent = "";
+                } else if (current >= 3) {
+                    const seconds = Math.ceil((total - current) * averageFrameMs / 1000);
+                    const hours = Math.floor(seconds / 3600);
+                    const minutes = Math.floor(seconds / 60) % 60;
+                    const pad = value => String(value).padStart(2, "0");
+                    renderEta.textContent = `Time remaining: ≈ ${hours ? hours + ":" : ""}${pad(minutes)}:${pad(seconds % 60)}`;
+                }
             }
 
             // --- EVENT HANDLERS ---
@@ -986,7 +965,7 @@
             fontSizeInput.addEventListener("input", () => updateMapMarkers());
             showMarkersInput.addEventListener("change", () => updateMapMarkers());
             addBtn.addEventListener("click", () => addCheckpoint());
-            previewBtn.addEventListener("click", () => startPreview());
+            previewBtn.addEventListener("click", () => activePreview ? stopPreview() : startPreview());
             recordBtn.addEventListener("click", () => startRecordingFrameByFrame());
             
             clearBtn.addEventListener("click", () => {
@@ -1000,6 +979,7 @@
 
             window.addEventListener('keydown', (e) => {
                 if (e.key === 'Escape') {
+                    stopPreview();
                     if (!jsonModal.classList.contains("hidden")) {
                         jsonModal.classList.add("hidden");
                     }
